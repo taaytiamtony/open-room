@@ -1,0 +1,4 @@
+module OpenRoomDSP {
+    header "openroom_dsp.h"
+    export *
+}
