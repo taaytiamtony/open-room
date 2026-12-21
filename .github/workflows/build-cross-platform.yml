@@ -1,0 +1,61 @@
+name: Build & Test (macOS, Windows, Linux)
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  macos:
+    name: macOS (SwiftUI + CoreAudio)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift DSP Tests
+        run: swift run OpenRoomDSPTests
+      - name: Build macOS Release Binary
+        run: swift build -c release
+      - name: Run Cross-Platform C++20 Tests (Portable Decoder)
+        run: chmod +x scripts/test_cross_platform.sh && ./scripts/test_cross_platform.sh
+
+  linux:
+    name: Linux x64 (ALSA/PipeWire + WebKitGTK)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build & optional WebKitGTK dev dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev
+      - name: Build & Package Linux Release
+        run: chmod +x scripts/build_linux.sh && ./scripts/build_linux.sh
+      - name: Run Desktop Bridge Integration Test
+        run: |
+          node --check CrossPlatform/ui/app.js
+          node Tests/CrossPlatformIntegration/test_desktop_api.mjs ./build-linux/OpenRoomDesktop ./CrossPlatform/ui
+      - name: Upload Linux Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenRoom-Linux-x64
+          path: dist/OpenRoom-*-Linux-*.tar.gz
+
+  windows:
+    name: Windows x64 (WASAPI + WinMM MIDI)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, Test & Package Windows x64
+        shell: pwsh
+        run: ./scripts/build_windows.ps1 -BuildType Release -Version 1.0.0
+      - name: Run Desktop Bridge Integration Test
+        shell: pwsh
+        run: |
+          node --check CrossPlatform/ui/app.js
+          node Tests/CrossPlatformIntegration/test_desktop_api.mjs ./build-win64/Release/OpenRoomDesktop.exe ./CrossPlatform/ui
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenRoom-Windows-x64
+          path: dist/OpenRoom-*-Windows-x64.zip

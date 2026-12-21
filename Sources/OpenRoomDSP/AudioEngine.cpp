@@ -1,10 +1,27 @@
 #include "AudioEngine.hpp"
 
-#include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <mmreg.h>
+#include <ksmedia.h>
+#elif defined(__linux__)
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 namespace openroom {
 
@@ -30,6 +47,16 @@ AudioEngine::AudioEngine(double initialSampleRate, uint32_t preferredBufferFrame
 AudioEngine::~AudioEngine() noexcept {
     stop();
 }
+
+const char* AudioEngine::backendName() const noexcept {
+#if defined(__APPLE__)
+    return isRunning_.load(std::memory_order_acquire) ? "CoreAudio" : "CoreAudio (Offline)";
+#else
+    return activeBackendName_.load(std::memory_order_acquire);
+#endif
+}
+
+#if defined(__APPLE__)
 
 void AudioEngine::configureLowLatencyDevice() noexcept {
     AudioDeviceID deviceID = kAudioObjectUnknown;
@@ -165,6 +192,401 @@ void AudioEngine::stop() noexcept {
     }
     isRunning_.store(false, std::memory_order_release);
 }
+
+#elif defined(_WIN32)
+
+bool AudioEngine::start() noexcept {
+    if (isRunning_.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+    stopRequested_.store(false, std::memory_order_release);
+    std::atomic<int> initState{0}; // 0=pending, 1=ok, -1=failed
+
+    audioThread_ = std::thread([this, &initState]() noexcept {
+        const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool shouldUninit = SUCCEEDED(hrCo);
+
+        IMMDeviceEnumerator* enumerator = nullptr;
+        IMMDevice* device = nullptr;
+        IAudioClient* audioClient = nullptr;
+        IAudioRenderClient* renderClient = nullptr;
+        WAVEFORMATEX* mixFormat = nullptr;
+        HANDLE audioEvent = nullptr;
+        HANDLE avrtHandle = nullptr;
+        HMODULE avrtModule = nullptr;
+
+        auto cleanup = [&]() noexcept {
+            if (audioClient) audioClient->Stop();
+            if (avrtHandle && avrtModule) {
+                using RevertFn = BOOL(WINAPI*)(HANDLE);
+                auto revertFn = reinterpret_cast<RevertFn>(GetProcAddress(avrtModule, "AvRevertMmThreadCharacteristics"));
+                if (revertFn) revertFn(avrtHandle);
+            }
+            if (avrtModule) FreeLibrary(avrtModule);
+            if (audioEvent) CloseHandle(audioEvent);
+            if (mixFormat) CoTaskMemFree(mixFormat);
+            if (renderClient) renderClient->Release();
+            if (audioClient) audioClient->Release();
+            if (device) device->Release();
+            if (enumerator) enumerator->Release();
+            if (shouldUninit) CoUninitialize();
+        };
+
+        HRESULT hr = CoCreateInstance(
+            __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator)
+        );
+        if (FAILED(hr) || !enumerator) { initState.store(-1, std::memory_order_release); cleanup(); return; }
+
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        if (FAILED(hr) || !device) { initState.store(-1, std::memory_order_release); cleanup(); return; }
+
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&audioClient));
+        if (FAILED(hr) || !audioClient) { initState.store(-1, std::memory_order_release); cleanup(); return; }
+
+        hr = audioClient->GetMixFormat(&mixFormat);
+        if (FAILED(hr) || !mixFormat || mixFormat->nSamplesPerSec < 22050) {
+            initState.store(-1, std::memory_order_release); cleanup(); return;
+        }
+
+        // Adopt the Windows WASAPI shared mix sample rate for zero-resampling low latency
+        sampleRate_ = static_cast<double>(mixFormat->nSamplesPerSec);
+        previewSynth_.setSampleRate(sampleRate_);
+        sequencer_.setSampleRate(sampleRate_);
+        playlist_.setSampleRate(sampleRate_);
+        mixer_.setSampleRate(sampleRate_);
+        telemSampleRate_.store(sampleRate_, std::memory_order_relaxed);
+
+        REFERENCE_TIME defaultPeriod = 0;
+        REFERENCE_TIME minPeriod = 0;
+        audioClient->GetDevicePeriod(&defaultPeriod, &minPeriod);
+        const REFERENCE_TIME reqDuration = defaultPeriod > 0 ? defaultPeriod : 100000; // 10 ms fallback
+
+        audioEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!audioEvent) { initState.store(-1, std::memory_order_release); cleanup(); return; }
+
+        hr = audioClient->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            reqDuration,
+            0,
+            mixFormat,
+            nullptr
+        );
+        if (FAILED(hr)) { initState.store(-1, std::memory_order_release); cleanup(); return; }
+
+        hr = audioClient->SetEventHandle(audioEvent);
+        if (FAILED(hr)) { initState.store(-1, std::memory_order_release); cleanup(); return; }
+
+        UINT32 actualBufferFrames = 0;
+        hr = audioClient->GetBufferSize(&actualBufferFrames);
+        if (FAILED(hr) || actualBufferFrames == 0) { initState.store(-1, std::memory_order_release); cleanup(); return; }
+
+        bufferFrames_ = actualBufferFrames;
+        telemBufferFrames_.store(bufferFrames_, std::memory_order_relaxed);
+
+        hr = audioClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&renderClient));
+        if (FAILED(hr) || !renderClient) { initState.store(-1, std::memory_order_release); cleanup(); return; }
+
+        // Pre-allocate scratch buffers BEFORE entering the RT audio loop (zero allocations in loop!)
+        rtScratchL_.assign(actualBufferFrames, 0.0f);
+        rtScratchR_.assign(actualBufferFrames, 0.0f);
+
+        bool isFloatFormat = (mixFormat->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+        if (mixFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mixFormat->cbSize >= 22) {
+            const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mixFormat);
+            isFloatFormat = (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE);
+        }
+        const uint32_t outChannels = std::max<uint32_t>(1, mixFormat->nChannels);
+
+        // Request Pro Audio MMCSS real-time priority dynamically via avrt.dll
+        avrtModule = LoadLibraryW(L"avrt.dll");
+        if (avrtModule) {
+            using SetCharsFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+            auto setCharsFn = reinterpret_cast<SetCharsFn>(GetProcAddress(avrtModule, "AvSetMmThreadCharacteristicsW"));
+            if (setCharsFn) {
+                DWORD taskIndex = 0;
+                avrtHandle = setCharsFn(L"Pro Audio", &taskIndex);
+            }
+        }
+
+        // Pre-fill initial silence buffer before Start()
+        BYTE* initData = nullptr;
+        if (SUCCEEDED(renderClient->GetBuffer(actualBufferFrames, &initData)) && initData) {
+            std::memset(initData, 0, static_cast<size_t>(actualBufferFrames) * mixFormat->nBlockAlign);
+            renderClient->ReleaseBuffer(actualBufferFrames, 0);
+        }
+
+        hr = audioClient->Start();
+        if (FAILED(hr)) { initState.store(-1, std::memory_order_release); cleanup(); return; }
+
+        activeBackendName_.store("WASAPI", std::memory_order_release);
+        isRunning_.store(true, std::memory_order_release);
+        initState.store(1, std::memory_order_release);
+
+        while (!stopRequested_.load(std::memory_order_acquire)) {
+            const DWORD waitRes = WaitForSingleObject(audioEvent, 200);
+            if (waitRes != WAIT_OBJECT_0) continue;
+
+            UINT32 padding = 0;
+            if (FAILED(audioClient->GetCurrentPadding(&padding))) break;
+            if (padding >= actualBufferFrames) continue;
+
+            const UINT32 framesToWrite = actualBufferFrames - padding;
+            BYTE* outData = nullptr;
+            if (FAILED(renderClient->GetBuffer(framesToWrite, &outData)) || !outData) continue;
+
+            processBlock(rtScratchL_.data(), rtScratchR_.data(), framesToWrite);
+
+            if (isFloatFormat && mixFormat->wBitsPerSample == 32) {
+                float* dst = reinterpret_cast<float*>(outData);
+                for (UINT32 i = 0; i < framesToWrite; ++i) {
+                    const float l = rtScratchL_[i];
+                    const float r = rtScratchR_[i];
+                    if (outChannels == 1) {
+                        dst[i] = 0.5f * (l + r);
+                    } else {
+                        dst[i * outChannels + 0] = l;
+                        dst[i * outChannels + 1] = r;
+                        for (uint32_t c = 2; c < outChannels; ++c) dst[i * outChannels + c] = 0.0f;
+                    }
+                }
+            } else if (mixFormat->wBitsPerSample == 16) {
+                int16_t* dst = reinterpret_cast<int16_t*>(outData);
+                for (UINT32 i = 0; i < framesToWrite; ++i) {
+                    const int16_t l = static_cast<int16_t>(std::clamp(rtScratchL_[i], -1.0f, 1.0f) * 32767.0f);
+                    const int16_t r = static_cast<int16_t>(std::clamp(rtScratchR_[i], -1.0f, 1.0f) * 32767.0f);
+                    if (outChannels == 1) {
+                        dst[i] = static_cast<int16_t>((static_cast<int32_t>(l) + static_cast<int32_t>(r)) / 2);
+                    } else {
+                        dst[i * outChannels + 0] = l;
+                        dst[i * outChannels + 1] = r;
+                        for (uint32_t c = 2; c < outChannels; ++c) dst[i * outChannels + c] = 0;
+                    }
+                }
+            } else {
+                std::memset(outData, 0, static_cast<size_t>(framesToWrite) * mixFormat->nBlockAlign);
+            }
+
+            renderClient->ReleaseBuffer(framesToWrite, 0);
+        }
+
+        isRunning_.store(false, std::memory_order_release);
+        activeBackendName_.store("WASAPI (Offline)", std::memory_order_release);
+        cleanup();
+    });
+
+    while (initState.load(std::memory_order_acquire) == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (initState.load(std::memory_order_acquire) != 1) {
+        if (audioThread_.joinable()) audioThread_.join();
+        return false;
+    }
+    return true;
+}
+
+void AudioEngine::stop() noexcept {
+    stopRequested_.store(true, std::memory_order_release);
+    if (audioThread_.joinable()) {
+        audioThread_.join();
+    }
+    isRunning_.store(false, std::memory_order_release);
+}
+
+#elif defined(__linux__)
+
+namespace {
+// Minimal ALSA / PulseAudio-Simple ABI declarations loaded dynamically via dlopen
+// so Linux builds need zero extra dev packages and work on PipeWire, PulseAudio, and raw ALSA.
+struct snd_pcm_t;
+constexpr int kSndPcmStreamPlayback = 0;
+constexpr int kSndPcmFormatFloatLE = 14;
+constexpr int kSndPcmAccessRWInterleaved = 3;
+
+struct pa_simple;
+enum pa_stream_direction_t { PA_STREAM_PLAYBACK = 1 };
+enum pa_sample_format_t { PA_SAMPLE_FLOAT32LE = 5 };
+struct pa_sample_spec {
+    pa_sample_format_t format;
+    uint32_t rate;
+    uint8_t channels;
+};
+struct pa_buffer_attr {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+};
+} // namespace
+
+bool AudioEngine::start() noexcept {
+    if (isRunning_.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+    stopRequested_.store(false, std::memory_order_release);
+    std::atomic<int> initState{0}; // 0=pending, 1=ok, -1=failed
+
+    audioThread_ = std::thread([this, &initState]() noexcept {
+        // Pre-allocate scratch buffers before entering RT loop (zero allocations in render loop!)
+        const uint32_t frames = std::clamp<uint32_t>(bufferFrames_, 64, 2048);
+        rtScratchL_.assign(frames, 0.0f);
+        rtScratchR_.assign(frames, 0.0f);
+        rtInterleaved_.assign(static_cast<size_t>(frames) * 2, 0.0f);
+
+        // Try raising audio thread priority gracefully if permitted by system limits
+        sched_param sp{};
+        sp.sched_priority = 20;
+        pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+
+        // 1) Try ALSA (automatically routes through PipeWire / PulseAudio "default" plugin)
+        void* alsaLib = dlopen("libasound.so.2", RTLD_LAZY);
+        if (alsaLib) {
+            using OpenFn = int(*)(snd_pcm_t**, const char*, int, int);
+            using SetParamsFn = int(*)(snd_pcm_t*, int, int, unsigned int, unsigned int, int, unsigned int);
+            using WriteiFn = long(*)(snd_pcm_t*, const void*, unsigned long);
+            using RecoverFn = int(*)(snd_pcm_t*, int, int);
+            using CloseFn = int(*)(snd_pcm_t*);
+
+            auto pOpen = reinterpret_cast<OpenFn>(dlsym(alsaLib, "snd_pcm_open"));
+            auto pSetParams = reinterpret_cast<SetParamsFn>(dlsym(alsaLib, "snd_pcm_set_params"));
+            auto pWritei = reinterpret_cast<WriteiFn>(dlsym(alsaLib, "snd_pcm_writei"));
+            auto pRecover = reinterpret_cast<RecoverFn>(dlsym(alsaLib, "snd_pcm_recover"));
+            auto pClose = reinterpret_cast<CloseFn>(dlsym(alsaLib, "snd_pcm_close"));
+
+            snd_pcm_t* pcm = nullptr;
+            if (pOpen && pSetParams && pWritei && pRecover && pClose &&
+                pOpen(&pcm, "default", kSndPcmStreamPlayback, 0) >= 0 && pcm) {
+                const unsigned int rate = static_cast<unsigned int>(std::round(sampleRate_));
+                const unsigned int latencyUs = std::max<unsigned int>(
+                    8000u,
+                    static_cast<unsigned int>((static_cast<double>(frames) * 2.0 / sampleRate_) * 1000000.0)
+                );
+                if (pSetParams(pcm, kSndPcmFormatFloatLE, kSndPcmAccessRWInterleaved, 2, rate, 1, latencyUs) >= 0) {
+                    bufferFrames_ = frames;
+                    telemBufferFrames_.store(bufferFrames_, std::memory_order_relaxed);
+                    telemSampleRate_.store(sampleRate_, std::memory_order_relaxed);
+                    activeBackendName_.store("ALSA / PipeWire", std::memory_order_release);
+                    isRunning_.store(true, std::memory_order_release);
+                    initState.store(1, std::memory_order_release);
+
+                    while (!stopRequested_.load(std::memory_order_acquire)) {
+                        processBlock(rtScratchL_.data(), rtScratchR_.data(), frames);
+                        for (uint32_t i = 0; i < frames; ++i) {
+                            rtInterleaved_[i * 2 + 0] = rtScratchL_[i];
+                            rtInterleaved_[i * 2 + 1] = rtScratchR_[i];
+                        }
+                        long written = pWritei(pcm, rtInterleaved_.data(), frames);
+                        if (written < 0) {
+                            pRecover(pcm, static_cast<int>(written), 1);
+                        }
+                    }
+
+                    pClose(pcm);
+                    dlclose(alsaLib);
+                    isRunning_.store(false, std::memory_order_release);
+                    activeBackendName_.store("ALSA (Offline)", std::memory_order_release);
+                    return;
+                }
+                pClose(pcm);
+            }
+            dlclose(alsaLib);
+        }
+
+        // 2) Fallback: PulseAudio Simple (libpulse-simple.so.0, also supported by pipewire-pulse)
+        void* paLib = dlopen("libpulse-simple.so.0", RTLD_LAZY);
+        if (paLib) {
+            using PaNewFn = pa_simple*(*)(const char*, const char*, pa_stream_direction_t, const char*,
+                                          const char*, const pa_sample_spec*, const void*, const pa_buffer_attr*, int*);
+            using PaWriteFn = int(*)(pa_simple*, const void*, size_t, int*);
+            using PaFreeFn = void(*)(pa_simple*);
+
+            auto pNew = reinterpret_cast<PaNewFn>(dlsym(paLib, "pa_simple_new"));
+            auto pWrite = reinterpret_cast<PaWriteFn>(dlsym(paLib, "pa_simple_write"));
+            auto pFree = reinterpret_cast<PaFreeFn>(dlsym(paLib, "pa_simple_free"));
+
+            if (pNew && pWrite && pFree) {
+                pa_sample_spec ss{};
+                ss.format = PA_SAMPLE_FLOAT32LE;
+                ss.rate = static_cast<uint32_t>(std::round(sampleRate_));
+                ss.channels = 2;
+
+                const uint32_t blockBytes = frames * 2 * sizeof(float);
+                pa_buffer_attr attr{};
+                attr.maxlength = blockBytes * 4;
+                attr.tlength = blockBytes * 2;
+                attr.prebuf = static_cast<uint32_t>(-1);
+                attr.minreq = blockBytes;
+                attr.fragsize = static_cast<uint32_t>(-1);
+
+                int err = 0;
+                pa_simple* pa = pNew(nullptr, "Open Room DAW", PA_STREAM_PLAYBACK, nullptr, "Main Output", &ss, nullptr, &attr, &err);
+                if (pa) {
+                    bufferFrames_ = frames;
+                    telemBufferFrames_.store(bufferFrames_, std::memory_order_relaxed);
+                    telemSampleRate_.store(sampleRate_, std::memory_order_relaxed);
+                    activeBackendName_.store("PulseAudio", std::memory_order_release);
+                    isRunning_.store(true, std::memory_order_release);
+                    initState.store(1, std::memory_order_release);
+
+                    while (!stopRequested_.load(std::memory_order_acquire)) {
+                        processBlock(rtScratchL_.data(), rtScratchR_.data(), frames);
+                        for (uint32_t i = 0; i < frames; ++i) {
+                            rtInterleaved_[i * 2 + 0] = rtScratchL_[i];
+                            rtInterleaved_[i * 2 + 1] = rtScratchR_[i];
+                        }
+                        if (pWrite(pa, rtInterleaved_.data(), blockBytes, &err) < 0) {
+                            break;
+                        }
+                    }
+
+                    pFree(pa);
+                    dlclose(paLib);
+                    isRunning_.store(false, std::memory_order_release);
+                    activeBackendName_.store("PulseAudio (Offline)", std::memory_order_release);
+                    return;
+                }
+            }
+            dlclose(paLib);
+        }
+
+        activeBackendName_.store("Offline", std::memory_order_release);
+        initState.store(-1, std::memory_order_release);
+    });
+
+    while (initState.load(std::memory_order_acquire) == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (initState.load(std::memory_order_acquire) != 1) {
+        if (audioThread_.joinable()) audioThread_.join();
+        return false;
+    }
+    return true;
+}
+
+void AudioEngine::stop() noexcept {
+    stopRequested_.store(true, std::memory_order_release);
+    if (audioThread_.joinable()) {
+        audioThread_.join();
+    }
+    isRunning_.store(false, std::memory_order_release);
+}
+
+#else
+
+bool AudioEngine::start() noexcept {
+    activeBackendName_.store("Offline", std::memory_order_release);
+    return false;
+}
+
+void AudioEngine::stop() noexcept {
+    isRunning_.store(false, std::memory_order_release);
+}
+
+#endif
 
 void AudioEngine::setPlaying(bool playing) noexcept {
     isPlaying_.store(playing, std::memory_order_release);
@@ -650,6 +1072,7 @@ uint32_t AudioEngine::readScope(float* outSamples, uint32_t maxSamples) noexcept
     return static_cast<uint32_t>(scopeRing_.popBatch(outSamples, maxSamples));
 }
 
+#if defined(__APPLE__)
 OSStatus AudioEngine::renderCallback(
     void* inRefCon,
     AudioUnitRenderActionFlags* /*ioActionFlags*/,
@@ -672,6 +1095,7 @@ OSStatus AudioEngine::renderCallback(
     engine->processBlock(outL, outR, inNumberFrames);
     return noErr;
 }
+#endif
 
 void AudioEngine::applyCommand(const EngineCommand& cmd) noexcept {
     switch (cmd.type) {

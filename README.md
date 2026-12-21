@@ -1,13 +1,13 @@
 # Open Room Project
 
-Open-source macOS DAW inspired by **FL Studio**, built with a clean matte dark-slate native macOS UI and a strictly real-time safe **C++20 CoreAudio DSP Engine**.
+Open-source cross-platform DAW (**macOS, Windows, and Linux**) inspired by **FL Studio**, built with a clean matte dark-slate UI and a strictly real-time safe **C++20 DSP Engine** (CoreAudio / WASAPI / ALSA & PipeWire).
 
 ![Open Room DAW v1.0.0](docs/screenshot.png)
 
-## Stack (Apple Silicon + Intel Universal)
-- **Audio Engine (`OpenRoomDSP`)**: Pure C++20 over CoreAudio (`AudioUnit` HAL, target 256 frames / ~5.3 ms @ 48 kHz), lock-free SPSC ring buffers, zero heap allocations / zero locks on the audio thread.
-- **UI Layer (`OpenRoomApp`)**: Native SwiftUI + AppKit + Metal-backed `Canvas` for 60/120 fps waveforms, meters, piano roll, and arrangement grids.
-- **Distribution**: Free ad-hoc signed `.app` packaged into a Universal macOS `.dmg` (no paid Apple Developer account required).
+## Stack
+- **Audio Engine (`OpenRoomDSP`)**: Pure C++20 real-time engine — **CoreAudio** (`AudioUnit` HAL) on macOS, **WASAPI** (event-driven Pro Audio RT thread) on Windows, and **ALSA / PipeWire + PulseAudio** on Linux. Lock-free SPSC ring buffers, zero heap allocations / zero locks on the audio thread.
+- **macOS UI (`OpenRoomApp`)**: Native SwiftUI + AppKit + Metal-backed `Canvas` (Apple Silicon + Intel Universal `.dmg`).
+- **Windows & Linux UI (`OpenRoomDesktop`)**: Native C++20 desktop host linking `OpenRoomDSP` in-process with the Matte FL-Studio workspace UI (`CrossPlatform/ui`), native GTK3+WebKitGTK window on Linux (or `--app` window fallback) and WinMM MIDI / VST3+LV2 scanner. See [docs/CROSS_PLATFORM.md](docs/CROSS_PLATFORM.md).
 - **License**: MIT.
 
 ## Implemented Phases
@@ -21,6 +21,8 @@ Open-source macOS DAW inspired by **FL Studio**, built with a clean matte dark-s
 - **Phase 8 (`v1.0.0`):** Authentic minimalist matte FL Studio UI redesign (zero liquid glass, zero neon glow, zero blurred orbs, crisp 1px hardware slate chrome & classic steel-grey/terracotta step sequencer), real-time 24-voice + multi-FX stress profiling (< 5.33 ms RT budget), and final Universal macOS release (`OpenRoom-1.0.0-macOS-Universal.dmg`).
 
 ## Build & Run
+
+### macOS (Native SwiftUI + CoreAudio)
 ```bash
 # Run DSP unit tests
 swift run OpenRoomDSPTests
@@ -31,4 +33,21 @@ swift run OpenRoom
 # Build Universal Release .app & .dmg (Apple Silicon + Intel)
 chmod +x scripts/build_dmg.sh
 ./scripts/build_dmg.sh
+```
+
+### Windows (x64, MSVC + WASAPI)
+```powershell
+./scripts/build_windows.ps1
+```
+
+### Linux (x64 / arm64, ALSA / PipeWire + WebKitGTK)
+```bash
+chmod +x scripts/build_linux.sh
+./scripts/build_linux.sh
+```
+
+### Cross-Platform C++20 & Bridge Verification (macOS / Linux)
+```bash
+chmod +x scripts/test_cross_platform.sh
+./scripts/test_cross_platform.sh
 ```

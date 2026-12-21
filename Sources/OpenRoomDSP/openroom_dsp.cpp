@@ -25,6 +25,10 @@ void or_engine_stop(OREngine* engine) {
     if (engine) engine->impl.stop();
 }
 
+const char* or_engine_backend_name(OREngine* engine) {
+    return engine ? engine->impl.backendName() : "Offline";
+}
+
 void or_engine_set_playing(OREngine* engine, bool playing) {
     if (engine) engine->impl.setPlaying(playing);
 }

@@ -1,5 +1,8 @@
-# Build outputs & SwiftPM
+# Build outputs & SwiftPM / CMake
 .build/
+.build-crossplatform/
+build-linux/
+build-win64/
 .swiftpm/
 dist/
 *.dmg

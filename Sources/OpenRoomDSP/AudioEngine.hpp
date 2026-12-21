@@ -1,10 +1,14 @@
 #pragma once
 
+#if defined(__APPLE__)
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
+#endif
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <thread>
 #include <vector>
 #include "include/openroom_dsp.h"
 #include "LockFreeRingBuffer.hpp"
@@ -101,6 +105,7 @@ public:
 
     bool start() noexcept;
     void stop() noexcept;
+    const char* backendName() const noexcept;
 
     // Transport & Global Controls
     void setPlaying(bool playing) noexcept;
@@ -187,19 +192,30 @@ public:
     void processBlock(float* outL, float* outR, uint32_t numFrames) noexcept;
 
 private:
+#if defined(__APPLE__)
     static OSStatus renderCallback(
         void* inRefCon,
         AudioUnitRenderActionFlags* ioActionFlags,
-        const AudioTimeStamp* inTimeStamp,
+        const AudioTimeStamp* ioTimeStamp,
         UInt32 inBusNumber,
         UInt32 inNumberFrames,
         AudioBufferList* ioData
     ) noexcept;
 
     void configureLowLatencyDevice() noexcept;
+    AudioUnit outputUnit_ = nullptr;
+#else
+    void audioThreadLoop() noexcept;
+    std::thread audioThread_;
+    std::atomic<bool> stopRequested_{false};
+    std::vector<float> rtScratchL_;
+    std::vector<float> rtScratchR_;
+    std::vector<float> rtInterleaved_;
+    std::atomic<const char*> activeBackendName_{"Offline"};
+#endif
+
     void applyCommand(const EngineCommand& cmd) noexcept;
 
-    AudioUnit outputUnit_ = nullptr;
     std::atomic<bool> isRunning_{false};
 
     // Lock-free parameters

@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Open Room DAW</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script>
+    window.__OPENROOM_TOKEN__ = "__OPENROOM_SESSION_TOKEN__";
+  </script>
+</head>
+<body>
+  <div id="app">
+    <!-- Top Matte Studio Toolbar -->
+    <header id="toolbar">
+      <div class="tb-group brand">
+        <span class="brand-dot"></span>
+        <span class="brand-name">OPEN ROOM</span>
+        <span class="brand-ver">v1.0</span>
+      </div>
+
+      <div class="tb-group transport">
+        <button id="btn-mode-pat" class="pill active" title="Pattern Mode">PAT</button>
+        <button id="btn-mode-song" class="pill" title="Song Mode">SONG</button>
+        <button id="btn-play" class="btn-icon play" title="Play / Pause (Space)">&#9654;</button>
+        <button id="btn-stop" class="btn-icon" title="Stop & Rewind">&#9632;</button>
+        <div class="lcd" id="lcd-clock">001:01:01</div>
+      </div>
+
+      <div class="tb-group tempo">
+        <label class="micro-lbl">BPM</label>
+        <input id="inp-bpm" type="number" min="20" max="522" step="0.5" value="130" class="lcd-input" />
+        <button id="btn-tap" class="btn-sm" title="Tap Tempo">TAP</button>
+        <select id="sel-timesig" class="sel-sm" title="Time Signature">
+          <option value="4/4" selected>4/4</option>
+          <option value="3/4">3/4</option>
+          <option value="6/8">6/8</option>
+          <option value="5/4">5/4</option>
+        </select>
+        <button id="btn-metro" class="btn-sm" title="Metronome">METRO</button>
+        <select id="sel-metro-sound" class="sel-sm" title="Metronome Click">
+          <option value="0">Tick</option>
+          <option value="1">Wood</option>
+          <option value="2">Beep</option>
+          <option value="3">Rim</option>
+        </select>
+        <button id="btn-count" class="btn-sm" title="Countdown">3-2-1</button>
+      </div>
+
+      <div class="tb-group master-ctrls">
+        <div class="slider-pair">
+          <span class="micro-lbl">SWING</span>
+          <input id="rng-swing" type="range" min="0" max="100" value="14" />
+        </div>
+        <div class="slider-pair">
+          <span class="micro-lbl">VOL</span>
+          <input id="rng-master-vol" type="range" min="0" max="125" value="85" />
+        </div>
+        <div class="slider-pair">
+          <span class="micro-lbl">PITCH</span>
+          <input id="rng-master-pitch" type="range" min="-12" max="12" value="0" />
+        </div>
+      </div>
+
+      <div class="tb-group meters">
+        <canvas id="cv-scope" width="130" height="30"></canvas>
+        <div class="peak-bars">
+          <div class="peak-track"><div id="peak-l" class="peak-fill"></div></div>
+          <div class="peak-track"><div id="peak-r" class="peak-fill"></div></div>
+        </div>
+        <div class="cpu-box" id="cpu-readout">CPU 0.0%<br />0 voices</div>
+      </div>
+
+      <div class="tb-group windows">
+        <button id="tog-browser" class="btn-sm active" title="Toggle Browser">BRW</button>
+        <button id="tog-playlist" class="btn-sm active" title="Playlist (F5)">F5 PL</button>
+        <button id="tog-rack" class="btn-sm active" title="Channel Rack (F6)">F6 CR</button>
+        <button id="tog-piano" class="btn-sm active" title="Piano Roll (F7)">F7 PR</button>
+        <button id="tog-mixer" class="btn-sm active" title="Mixer (F9)">F9 MX</button>
+        <span class="sep"></span>
+        <button id="btn-edison" class="btn-sm">Edison</button>
+        <button id="btn-analyzers" class="btn-sm">Scope</button>
+        <button id="btn-project" class="btn-sm">.orp</button>
+        <button id="btn-export" class="btn-sm accent">Export</button>
+        <button id="btn-midi" class="btn-sm">MIDI/VST</button>
+      </div>
+    </header>
+
+    <!-- Main Studio Body -->
+    <div id="workspace">
+      <!-- Left Browser Sidebar -->
+      <aside id="browser-pane">
+        <div class="pane-hdr">
+          <span class="pane-title">BROWSER</span>
+          <button id="btn-browser-rescan" class="btn-xs">Scan</button>
+        </div>
+        <div class="browser-controls">
+          <input id="inp-browser-search" type="text" placeholder="Search samples..." />
+          <div class="browser-dir-row">
+            <input id="inp-browser-dir" type="text" placeholder="Custom folder path..." />
+            <button id="btn-browser-go" class="btn-xs">Go</button>
+          </div>
+        </div>
+        <div id="browser-audition" class="audition-bar hidden">
+          <div class="aud-top">
+            <span id="aud-name">Sample.wav</span>
+            <button id="btn-aud-stop" class="btn-xs">Stop</button>
+          </div>
+          <canvas id="cv-audition" width="210" height="34"></canvas>
+          <div class="aud-actions">
+            <button id="btn-aud-load-ch" class="btn-xs accent">Load to Channel</button>
+            <button id="btn-aud-add-pl" class="btn-xs">Add to Playlist</button>
+          </div>
+        </div>
+        <div id="browser-list" class="scroll-list"></div>
+      </aside>
+
+      <!-- Docked 2x2 Studio Grid -->
+      <main id="studio-grid">
+        <div class="grid-row" id="row-top">
+          <!-- Playlist Window -->
+          <section class="studio-win" id="win-playlist">
+            <div class="pane-hdr">
+              <span class="pane-title">PLAYLIST <span class="pane-sub" id="pl-sub">SONG Mode</span></span>
+              <div class="pane-tools">
+                <button class="btn-xs pl-tool active" data-tool="draw">Draw</button>
+                <button class="btn-xs pl-tool" data-tool="delete">Del</button>
+                <select id="sel-pl-brush" class="sel-xs">
+                  <option value="pat:1">Pat 1</option>
+                  <option value="pat:2">Pat 2</option>
+                  <option value="pat:3">Pat 3</option>
+                  <option value="auto:0">Auto: Master Vol</option>
+                  <option value="auto:2">Auto: BPM</option>
+                </select>
+                <button id="btn-pl-clear" class="btn-xs">Clear</button>
+              </div>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="cv-playlist"></canvas>
+            </div>
+          </section>
+
+          <!-- Channel Rack & Step Sequencer -->
+          <section class="studio-win" id="win-rack">
+            <div class="pane-hdr">
+              <span class="pane-title">CHANNEL RACK <span class="pane-sub" id="cr-sub">Pattern 1</span></span>
+              <div class="pane-tools">
+                <select id="sel-pattern" class="sel-xs"></select>
+                <button id="btn-add-pattern" class="btn-xs" title="New Pattern">+Pat</button>
+                <select id="sel-steps" class="sel-xs">
+                  <option value="16" selected>16</option>
+                  <option value="32">32</option>
+                  <option value="64">64</option>
+                </select>
+                <button id="btn-fill-2" class="btn-xs" title="Fill each 2 steps">F2</button>
+                <button id="btn-fill-4" class="btn-xs" title="Fill each 4 steps">F4</button>
+                <button id="btn-euclid" class="btn-xs" title="Euclidean Fill">Euc</button>
+                <button id="btn-graph-ed" class="btn-xs" title="Graph Editor">Graph</button>
+                <select id="sel-add-ch" class="sel-xs">
+                  <option value="">+ Add...</option>
+                  <option value="0">Sampler</option>
+                  <option value="1">3xOsc</option>
+                  <option value="2">Open Synth</option>
+                  <option value="3">Drum Pad Rack</option>
+                  <option value="4">Loop Slicer</option>
+                  <option value="5">Layer</option>
+                </select>
+              </div>
+            </div>
+            <div id="rack-rows" class="scroll-list"></div>
+            <div id="graph-editor" class="graph-drawer hidden">
+              <div class="graph-hdr">
+                <span>GRAPH EDITOR</span>
+                <select id="sel-graph-mode" class="sel-xs">
+                  <option value="velocity">Velocity</option>
+                  <option value="note">Pitch</option>
+                  <option value="pan">Pan</option>
+                  <option value="modX">Filter Mod X</option>
+                  <option value="finePitch">Fine Pitch</option>
+                  <option value="shift">Shift</option>
+                </select>
+              </div>
+              <canvas id="cv-graph" height="68"></canvas>
+            </div>
+          </section>
+        </div>
+
+        <div class="grid-row" id="row-bottom">
+          <!-- Piano Roll Window -->
+          <section class="studio-win" id="win-piano">
+            <div class="pane-hdr">
+              <span class="pane-title">PIANO ROLL <span class="pane-sub" id="pr-sub">Channel</span></span>
+              <div class="pane-tools">
+                <button class="btn-xs pr-tool active" data-tool="draw">Draw</button>
+                <button class="btn-xs pr-tool" data-tool="delete">Del</button>
+                <button id="btn-pr-slide" class="btn-xs" title="Slide Note">Slide</button>
+                <button id="btn-pr-porta" class="btn-xs" title="Portamento Note">Porta</button>
+                <button id="btn-pr-quant" class="btn-xs">Quant</button>
+                <button id="btn-pr-legato" class="btn-xs">Legato</button>
+                <button id="btn-pr-arp" class="btn-xs">Arp</button>
+                <button id="btn-pr-clear" class="btn-xs">Clear</button>
+              </div>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="cv-pianoroll"></canvas>
+            </div>
+          </section>
+
+          <!-- 126-Track Mixer Window -->
+          <section class="studio-win" id="win-mixer">
+            <div class="pane-hdr">
+              <span class="pane-title">MIXER <span class="pane-sub" id="mx-sub">Master + 125 Inserts</span></span>
+              <div class="pane-tools">
+                <label class="micro-lbl">Visible Inserts:</label>
+                <select id="sel-mixer-count" class="sel-xs">
+                  <option value="16" selected>1–16</option>
+                  <option value="32">1–32</option>
+                  <option value="64">1–64</option>
+                  <option value="125">All 125</option>
+                </select>
+              </div>
+            </div>
+            <div class="mixer-layout">
+              <div id="mixer-strips" class="mixer-strips"></div>
+              <div id="mixer-inspector" class="mixer-inspector">
+                <div class="insp-title" id="mx-insp-title">Master — FX Rack</div>
+                <div class="mx-eq-row">
+                  <label>Low <input id="mx-eq-low" type="range" min="-12" max="12" step="0.5" value="0" /></label>
+                  <label>Mid <input id="mx-eq-mid" type="range" min="-12" max="12" step="0.5" value="0" /></label>
+                  <label>High <input id="mx-eq-high" type="range" min="-12" max="12" step="0.5" value="0" /></label>
+                </div>
+                <div id="mx-fx-slots" class="fx-slot-list"></div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <!-- Bottom Status Bar -->
+    <footer id="statusbar">
+      <div class="sb-left">
+        <span id="sb-led" class="led"></span>
+        <span id="sb-backend">Initializing...</span>
+        <span class="sb-sep">|</span>
+        <span id="sb-audio-spec">48.0 kHz | 256 frames (5.33 ms)</span>
+        <span class="sb-sep">|</span>
+        <span id="sb-status">Ready — Press Space to play, Z–M / Q–P to play keys</span>
+      </div>
+      <div class="sb-right" id="sb-meta">Open Room DAW v1.0.0 (MIT)</div>
+    </footer>
+  </div>
+
+  <!-- Generic Floating Modal Container -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-card" class="modal-card">
+      <div class="modal-hdr">
+        <span id="modal-title">Window</span>
+        <button id="modal-close" class="btn-xs">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

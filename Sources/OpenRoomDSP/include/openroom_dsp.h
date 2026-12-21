@@ -4,6 +4,16 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#if defined(_WIN32) && defined(OPENROOM_DSP_SHARED)
+  #if defined(OPENROOM_DSP_EXPORTS)
+    #define OR_DSP_API __declspec(dllexport)
+  #else
+    #define OR_DSP_API __declspec(dllimport)
+  #endif
+#else
+  #define OR_DSP_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -294,10 +304,11 @@ typedef struct ORTelemetry {
 } ORTelemetry;
 
 // Lifecycle
-OREngine* or_engine_create(double initial_sample_rate, uint32_t preferred_buffer_frames);
-void or_engine_destroy(OREngine* engine);
-bool or_engine_start(OREngine* engine);
-void or_engine_stop(OREngine* engine);
+OR_DSP_API OREngine* or_engine_create(double initial_sample_rate, uint32_t preferred_buffer_frames);
+OR_DSP_API void or_engine_destroy(OREngine* engine);
+OR_DSP_API bool or_engine_start(OREngine* engine);
+OR_DSP_API void or_engine_stop(OREngine* engine);
+OR_DSP_API const char* or_engine_backend_name(OREngine* engine);
 
 // Transport Controls
 void or_engine_set_playing(OREngine* engine, bool playing);
